@@ -1,0 +1,56 @@
+#!/bin/sh
+# stapel-healthcheck — the compose HEALTHCHECK the fleets write by hand today,
+# shipped in the image instead.
+#
+#   HEALTHCHECK CMD stapel-healthcheck /auth/api/health/
+#   healthcheck:
+#     test: ["CMD", "stapel-healthcheck", "/auth/api/health/"]
+#
+# Both fleets currently inline this:
+#
+#   test: ["CMD-SHELL", "python3 -c 'import urllib.request; \
+#           urllib.request.urlopen(\"http://localhost:8000/auth/api/health/\")'"]
+#
+# — once per service, in a YAML string, with two levels of quoting. That shape
+# has three defects a helper removes: a non-2xx status is only caught because
+# urlopen happens to raise (a 3xx to a login page is a PASS), the URL carries
+# a hardcoded port that the compose file also states elsewhere, and a
+# misquoted copy of it fails as "unhealthy" rather than as "your healthcheck
+# is broken".
+#
+# Argument: either a full URL, or a path, which is joined onto
+# http://127.0.0.1:${STAPEL_HEALTHCHECK_PORT:-8000}. With no argument it falls
+# back to $STAPEL_HEALTHCHECK_URL, and then to /api/health/ — stapel-core's
+# own health view, mounted under whatever prefix the service chose, which is
+# why the path is worth passing explicitly.
+#
+# 127.0.0.1, not localhost: a container whose /etc/hosts resolves localhost to
+# ::1 first spends the timeout on a refused IPv6 connect before trying IPv4,
+# and a healthcheck that is slower than its own `timeout:` is a healthcheck
+# that reports unhealthy for a reason that has nothing to do with the service.
+#
+# Exit 0 healthy, 1 not. Never anything else: docker treats any non-zero the
+# same way, and a helper that can fail for its OWN reasons (missing curl, bad
+# argument) must say so on stderr rather than pretend the service is down
+# quietly.
+set -eu
+
+target="${1:-${STAPEL_HEALTHCHECK_URL:-/api/health/}}"
+port="${STAPEL_HEALTHCHECK_PORT:-8000}"
+timeout="${STAPEL_HEALTHCHECK_TIMEOUT:-5}"
+
+case "$target" in
+    http://*|https://*) url="$target" ;;
+    /*)                 url="http://127.0.0.1:${port}${target}" ;;
+    *)                  url="http://127.0.0.1:${port}/${target}" ;;
+esac
+
+# --fail: a 4xx/5xx is a failure, which `urlopen` in a one-liner does not
+# reliably give you. --location is deliberately ABSENT: a health endpoint that
+# redirects is not healthy, it is misconfigured, and following the redirect
+# would hide exactly that.
+if curl --fail --silent --show-error --max-time "$timeout" --output /dev/null "$url"; then
+    exit 0
+fi
+echo "stapel-healthcheck: $url did not answer 2xx within ${timeout}s" >&2
+exit 1

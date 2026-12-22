@@ -1,0 +1,97 @@
+#!/bin/sh
+# stapel-entrypoint — prepare the container, then exec what it was told to run.
+#
+#   ENTRYPOINT ["stapel-entrypoint"]      (set by python-base)
+#   CMD ["gunicorn", "config.wsgi:application", "--bind", "0.0.0.0:8000"]
+#
+# It does ONE thing today, and it does it because nothing else in a container
+# can.
+#
+# ── Why a multiprocess metrics directory needs an entrypoint ────────────────
+#
+# A service running `gunicorn --workers 2` keeps a prometheus_client registry
+# PER WORKER, and a scrape reaches whichever worker the listening socket
+# handed the connection to. Measured on a client host: a gauge set in one
+# worker returned EMPTY on an instant query while a twenty-minute range
+# showed samples of 1. Counters undercount, gauges flap, and no alert rule
+# over an application metric can be trusted. A Celery prefork pool splits the
+# same way — task bodies in forked children, the exporter in the parent.
+#
+# prometheus_client's answer is PROMETHEUS_MULTIPROC_DIR: every value is
+# backed by an mmap'd file in one directory, and a MultiProcessCollector
+# aggregates them whichever process serves the scrape. Two things have to be
+# true for that to be correct, and only the container start can make the
+# second one true:
+#
+#   * the variable is in the ENVIRONMENT (prometheus_client picks its value
+#     class when prometheus_client.values is first imported, so a value
+#     assigned from Python is already too late) — that is compose's job;
+#
+#   * the directory is EMPTY when the container starts — that is this
+#     script's job. The files are named by pid, a restarted container hands
+#     out the same small pids again, and a leftover counter_9.db from the
+#     previous run is silently adopted by the new pid 9: a counter that jumps
+#     or goes backwards (which Prometheus reads as a reset), or a gauge stuck
+#     at a value nothing in this run ever set. Wrong numbers are believed;
+#     absent ones are not.
+#
+# Mount that directory as a tmpfs, per container. Not a named volume: a
+# volume survives the restart this script exists to clean up after, and two
+# containers sharing one would aggregate each other's workers into one
+# service's numbers.
+#
+# ── The rules this follows ──────────────────────────────────────────────────
+#
+# With PROMETHEUS_MULTIPROC_DIR unset it does nothing at all and execs its
+# arguments, so a service that has not adopted multiprocess metrics behaves
+# exactly as it did before this file existed.
+#
+# It NEVER refuses to start the service. A metrics directory that cannot be
+# created or cleaned is a monitoring problem; a container that will not boot
+# is an outage. Every failure here is a message on stderr and a normal start.
+#
+# `exec "$@"`: the service replaces this shell, so it is pid 1 and receives
+# SIGTERM from `docker stop` directly. A wrapper that stays between them is
+# how a graceful shutdown becomes a ten-second kill.
+set -eu
+
+prepare_metrics_dir() {
+    dir="${PROMETHEUS_MULTIPROC_DIR:-${prometheus_multiproc_dir:-}}"
+    [ -n "$dir" ] || return 0
+
+    if ! mkdir -p "$dir" 2>/dev/null; then
+        echo "stapel-entrypoint: cannot create PROMETHEUS_MULTIPROC_DIR=$dir;" \
+             "each worker will keep its own metrics and a scrape will report" \
+             "only one of them" >&2
+        return 0
+    fi
+    if [ ! -w "$dir" ]; then
+        echo "stapel-entrypoint: PROMETHEUS_MULTIPROC_DIR=$dir is not writable" \
+             "by uid $(id -u); mount it as a tmpfs with mode 1777" >&2
+        return 0
+    fi
+
+    # Only *.db, and only at the top level: this directory belongs to
+    # prometheus_client, but a wildcard rm in an entrypoint is worth keeping
+    # narrow anyway — the day someone points the variable at a path that also
+    # holds something else, the blast radius is the metric files.
+    removed=0
+    for f in "$dir"/*.db; do
+        [ -e "$f" ] || continue
+        rm -f "$f" 2>/dev/null && removed=$((removed + 1))
+    done
+    if [ "$removed" -gt 0 ]; then
+        echo "stapel-entrypoint: removed $removed stale metric file(s) from" \
+             "$dir (a previous run of this container)" >&2
+    fi
+}
+
+prepare_metrics_dir
+
+[ "$#" -gt 0 ] || {
+    echo "stapel-entrypoint: nothing to run — the image's CMD is empty and no" \
+         "command was given" >&2
+    exit 2
+}
+
+exec "$@"

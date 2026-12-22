@@ -1,0 +1,33 @@
+#!/usr/bin/env python
+"""stapel-runtime-check REQ... — would `pip install -r REQ` change this image?
+
+Runs `pip install --dry-run --report` for each requirements file and prints
+what would be installed. Exit 0 when nothing would (the project layer is a
+no-op), 1 when anything would or pip fails.
+"""
+import json
+import subprocess
+import sys
+
+if len(sys.argv) < 2:
+    print(__doc__.strip(), file=sys.stderr)
+    sys.exit(2)
+
+failed = False
+for req in sys.argv[1:]:
+    proc = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--dry-run", "--quiet",
+         "--disable-pip-version-check", "--report", "-", "-r", req],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        print(f"{req}: pip failed\n{proc.stderr}", file=sys.stderr)
+        failed = True
+        continue
+    report = json.loads(proc.stdout or "{}")
+    installs = sorted(
+        f"{i['metadata']['name']}=={i['metadata']['version']}" for i in report.get("install") or []
+    )
+    print(f"{req}: {len(installs)} would be installed" + (": " + ", ".join(installs) if installs else ""))
+    failed = failed or bool(installs)
+sys.exit(1 if failed else 0)

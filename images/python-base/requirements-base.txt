@@ -1,0 +1,112 @@
+# python-base — the pinned wheel set every Stapel service inherits.
+#
+# The rule for this file: a package belongs here when it is REACHED by
+# (almost) every service of both fleets AND its install is slow, either
+# because it compiles or because its dependency closure is large. A package
+# that only one or two services want stays in that service's own
+# requirements.txt, where a `pip install -r requirements.txt` on top of this
+# image adds it in seconds.
+#
+# Measured over the 17 Stapel services of two client fleets on 2026-09-13.
+# They are referred to throughout this repo as:
+#
+#   fleet M  a meetings/recordings product, 8 services: agent, auth, billing,
+#            cdn, notifications, profiles, recordings, workspaces (plus a
+#            diarization service and a benchmark harness outside the 17)
+#   fleet C  a classifieds marketplace, 9 services: agent, auth, billing, cdn,
+#            chat, classified-core, notifications, profiles, video
+#
+# Shares are stated per line and are the number of those 17 that reach the
+# package, directly or through stapel-core.
+#
+# Everything is pinned exactly. A base image rebuilt in six months must be
+# the base image that runs today — a range would let a weekly security
+# rebuild silently change the framework under seventeen services at once.
+# Bumping a pin is a commit here, a new tag, and a line in VERSIONS.md.
+
+# ─── stapel-core and its whole closure ──────────────────────────────────────
+# 17/17. This one line is most of the value of this image: it drags in Django,
+# djangorestframework, djangorestframework-dataclasses, drf-spectacular,
+# django-cors-headers, django-redis, PyJWT, cryptography, requests,
+# phonenumbers and jsonschema (stapel-core's declared dependencies), plus the
+# three extras both fleets select.
+#
+# [kafka]      confluent-kafka — fleet M selects it on all 8 services; fleet C
+#              selects nats instead. It is in the base anyway: it is a binary
+#              wheel carrying librdkafka, it is the single most expensive
+#              stapel-core extra to install, and half the estate wants it.
+# [nats]       nats-py — 17/17. Both fleets ride NATS.
+# [prometheus] prometheus-client — 17/17, the METRICS_BACKEND default.
+#
+# 0.88.1 (2026-09-20, verified on PyPI before this line was written). The
+# ladder of this line, because each rung was a real constraint: 0.67.0 while
+# 0.68.0 was cut but never published; then 0.68.1 — the first release
+# carrying `Django<7.0,>=5.2` + `djangorestframework>=3.18`, which both
+# fleets pin, so a 0.67.0 base was replacing this one wheel on every service
+# build; now 0.88.1, which is what carries
+# `stapel_core.observability.gunicorn` — the on_starting/child_exit hooks
+# /etc/stapel/gunicorn.conf.py imports, and the reason a multi-worker
+# container's metrics add up instead of reporting one worker's share. The
+# Django line below still does not need to change: this range admits 6.0.8,
+# which is what the explicit pin selects. The default gunicorn config guards
+# its import, so a service that pins an older stapel-core over this layer
+# still boots — it just boots without the hooks.
+# A service that pins a different
+# stapel-core re-installs exactly one small pure-Python wheel on top of this
+# layer; the closure above — which is the part that costs minutes — is
+# already here and is not touched.
+stapel-core[kafka,nats,prometheus]==0.88.1
+
+# ─── Django, pinned ahead of the resolver ───────────────────────────────────
+# Not redundant with the line above: left to resolve, the pin below is what
+# the whole estate gets, and it is stated here so a rebuild cannot drift.
+#
+# 6.0.8 is the CURRENT major, and it is what the first build of this image
+# resolved on its own before being pinned back to 5.2.17. That 5.2 pin was
+# not a fact about Django — it was the intersection with fleet C's own
+# `Django>=5.1,<6.0`, a stale declaration that has since been lifted to
+# `>=6.0,<7` in both fleets. Pinning a base image down to the oldest thing
+# any consumer happens to declare makes the estate's most out-of-date service
+# the ceiling for all seventeen.
+#
+# The `<6.1` bound stapel-core used to carry is gone too: it existed because
+# Django 6.1 removed the private `django.utils.cache.cc_delim_re` that DRF
+# imported up to 3.17.2, and DRF 3.18.0 dropped that import. stapel-core
+# 0.68.1 declares `Django>=5.2,<7.0` with `djangorestframework>=3.18`, so the
+# pair is coherent and 6.1 is no longer a trap — verified 2026-09-13 on
+# Python 3.14.6 (stapel-core's suite: 3725 passed on both 6.0.8 and 6.1.1).
+#
+# Staying on 6.0.x rather than 6.1.x is deliberate: it is the major the fleets
+# were told they are moving to, and one hop at a time is how seventeen
+# services move together. Bump when the fleets do, not before.
+Django==6.0.8
+
+# ─── The database driver ────────────────────────────────────────────────────
+# 17/17. The 9 fleet C services declare `psycopg[binary]>=3.1` themselves;
+# the 8 fleet M ones inherit a driver from the base image they use today.
+# [binary]
+# means a prebuilt libpq rides along in the wheel, so no service needs
+# libpq-dev or a compiler for it.
+psycopg[binary]==3.3.5
+
+# ─── The WSGI server ────────────────────────────────────────────────────────
+# 17/17 — every service's CMD is `gunicorn`.
+gunicorn==26.2.0
+
+# ─── The ASGI server ────────────────────────────────────────────────────────
+# 2/17 declare it (fleet C's chat and video services, the two that run
+# channels); a third consumer, fleet M's diarization service, reaches it
+# through ml-base. Below
+# the bar this file sets for itself, and in anyway, deliberately: [standard]
+# pulls uvloop and httptools, which are COMPILED extensions. Having their
+# wheels resident is what lets an ASGI service's own requirements.txt install
+# with no compiler in its image, which is the whole reason this base purges
+# build-essential. It costs ~3 MB.
+uvicorn[standard]==0.52.4
+
+# ─── The task queue ─────────────────────────────────────────────────────────
+# 11/17 declare it (all 9 fleet C services, fleet M's agent and workspaces);
+# the remaining 6 inherit it from the base image they use today, so the true
+# share of "has celery in the image" is 17/17. Pure Python plus kombu,
+# billiard and vine — small, but a closure nobody should resolve 17 times.
+celery==5.6.3

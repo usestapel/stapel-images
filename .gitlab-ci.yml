@@ -1,0 +1,330 @@
+# stapel-images CI — build every base image on a runner, never on a host that
+# is serving something.
+#
+# Two triggers, and the second one is the one that matters:
+#
+#   push to main   the image changed because somebody changed it
+#   schedule       nothing changed and the image is rebuilt anyway, so that a
+#                  CVE fixed in Debian or in a pinned wheel reaches seventeen
+#                  services without seventeen commits. Configure it under
+#                  Settings -> CI/CD -> Schedules; weekly is the intent.
+#
+# Merge requests build but never push: an image tag is a claim about main.
+
+stages:
+  - prepare
+  - build
+  - publish
+  - verify
+
+variables:
+  # Required by the `--mount=type=bind` in media-base and by inline caching.
+  DOCKER_BUILDKIT: "1"
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  REGISTRY_PREFIX: "$CI_REGISTRY_IMAGE"
+  # The stapel-tools commit whose catalog stapel-runtime carries and whose
+  # scaffold the verify jobs build. One value for both, so the image and the
+  # gate that grades it cannot disagree. Moved with a stapel release train,
+  # always to a commit that is already a released tag (README, "Moving the
+  # closure"). stapel-tools v0.82.1.
+  STAPEL_TOOLS_REF: "e5d61fd83b983653faf374a1eded8d4cec0d4adb"
+
+# The tag every job in a pipeline uses, computed ONCE.
+#
+# `date` per job would be wrong twice: two jobs either side of midnight UTC
+# would produce python-base:20260913-abc1234 and media-base:20260914-abc1234,
+# and a derived image would then be built FROM a tag that its own name denies
+# being related to. A dotenv artifact is the only thing that makes "the same
+# pipeline" mean one string.
+#
+# MAJOR is the moving tag. It is hand-maintained on purpose: it moves when a
+# consumer can upgrade without reading anything, and it stops moving — by
+# becoming 2 — the day one cannot. Nothing computes that.
+prepare:tag:
+  stage: prepare
+  image: alpine:3.21
+  variables:
+    MAJOR: "1"
+  script:
+    - export IMAGE_TAG="$(date -u +%Y%m%d)-${CI_COMMIT_SHORT_SHA}"
+    - echo "IMAGE_TAG=${IMAGE_TAG}" >> build.env
+    - echo "MAJOR=${MAJOR}" >> build.env
+    - cat build.env
+  artifacts:
+    reports:
+      dotenv: build.env
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+.docker:
+  image: docker:28-cli
+  services:
+    - docker:28-dind
+  before_script:
+    - docker info >/dev/null
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  # `changes` on the push/MR rules, absent on the schedule rule, and the
+  # asymmetry is the point. A README or VERSIONS.md commit used to rebuild and
+  # republish all four images, producing a new immutable tag whose content is
+  # byte-identical to the last one — tags that mean nothing, and a VERSIONS.md
+  # that can never catch up with itself, because writing the row is itself a
+  # commit. The weekly rebuild has the opposite job (rebuild when NOTHING
+  # changed, so upstream security fixes land), so it carries no `changes` at
+  # all.
+  #
+  # ALL FOUR images, not "the one whose directory changed". Two reasons, and
+  # the second is the one that matters:
+  #
+  #   * `images/$NAME/**/*` would read a per-job variable inside `changes`.
+  #     GitLab does expand variables there — and if it ever did not, the path
+  #     would match nothing and every image would silently stop being built,
+  #     on a green pipeline. A gate whose failure mode is "quietly gates
+  #     nothing" is not worth the granularity it buys.
+  #   * media-base is built FROM python-base of the same pipeline and the
+  #     same architecture, ml-base and stapel-runtime FROM media-base's.
+  #     Per-directory rules would make that chain conditional: a
+  #     python-base-only commit would leave media-base built on a parent
+  #     from another pipeline. All-or-nothing keeps the tags of one pipeline
+  #     related, which is what the shared IMAGE_TAG already promises.
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: &image_inputs
+        - .gitlab-ci.yml
+        - ci/**/*
+        - images/**/*
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *image_inputs
+      variables:
+        PUSH: "no"
+
+# ─── Two architectures, each built natively ─────────────────────────────────
+#
+# Every image is built twice: on GitLab's hosted amd64 runner and on its
+# hosted arm64 runner. The stands are x86_64 and pull amd64; the Apple-silicon
+# workstation pulls arm64 from the SAME tag and runs it without emulation.
+#
+# No QEMU anywhere. Emulating a `pip install` and a torch matmul turns minutes
+# into tens of minutes on every weekly rebuild; a native runner of each
+# architecture costs the same compute minutes per minute (small amd64 and
+# small arm64 both have cost factor 1 on GitLab.com). `ci/build.sh` refuses to
+# run on a daemon that is not the architecture it was asked for.
+#
+# Runner sizes are `small` on purpose: medium and large arm64 are Premium-only,
+# and this namespace is on Free. The amd64 side is pinned to the same size so
+# the two halves of a tag are built on comparable machines.
+#
+# The flow, per pipeline:
+#
+#   build:<arch>      python-base -> media-base -> stapel-runtime -> ml-base
+#                     in one job; node-build in its own. Each image is built,
+#                     SMOKED, and pushed as `<name>:<IMAGE_TAG>-<arch>`.
+#   manifest:<name>   once both architectures of that image are pushed:
+#                     assemble the index, check it lists linux/amd64 AND
+#                     linux/arm64, then write `<name>:<IMAGE_TAG>` and only
+#                     then the moving `<name>:<MAJOR>`.
+#
+# The names consumers pin are therefore the multi-arch indexes; a dated tag
+# resolves to the puller's own architecture with nothing changed on its side.
+# If one architecture fails, its manifest job never runs and NOTHING moves —
+# no dated index, no moving tag. A tag that serves one architecture and
+# 404s the other is worse than no tag. (The `-<arch>` tags of the half that
+# did build stay in the registry; nothing pins them.)
+#
+# Why the python chain is ONE job per architecture: a derived image is built
+# FROM `<parent>:<IMAGE_TAG>-<arch>`, and in one job that is the image just
+# built in the same daemon. That makes a merge-request pipeline — which
+# pushes nothing — able to build the derived images at all (as separate jobs
+# they asked the registry for a parent the MR never pushed), and it makes the
+# merge-request path and the main path the same commands. ml-base goes last:
+# it is the slowest and the one with the fewest consumers, and stapel-runtime
+# should not wait for torch.
+
+.arch:amd64:
+  tags: [saas-linux-small-amd64]
+  variables:
+    ARCH: amd64
+
+.arch:arm64:
+  tags: [saas-linux-small-arm64]
+  variables:
+    ARCH: arm64
+  # Docker-in-Docker on GitLab's arm64 runners loses packets when the inner
+  # bridge MTU exceeds the Google Cloud network's (GitLab's hosted-runner
+  # docs, issue 473739); 1400 is their documented workaround.
+  services:
+    - name: docker:28-dind
+      command: ["--mtu=1400"]
+
+.python-chain:
+  extends: .docker
+  stage: build
+  needs: ["prepare:tag"]
+  # torch's CPU wheel is ~200 MB and ml-base lands around 2 GB, after three
+  # other images. Its own timeout, so a shared-runner default cannot decide
+  # the weekly rebuild fails for a reason unrelated to the images.
+  timeout: 1h 30m
+  script:
+    - ./ci/build.sh python-base media-base stapel-runtime ml-base
+
+python-chain:amd64:
+  extends: [.python-chain, .arch:amd64]
+
+python-chain:arm64:
+  extends: [.python-chain, .arch:arm64]
+
+.node-build:
+  extends: .docker
+  stage: build
+  needs: ["prepare:tag"]
+  script:
+    - ./ci/build.sh node-build
+
+node-build:amd64:
+  extends: [.node-build, .arch:amd64]
+
+node-build:arm64:
+  extends: [.node-build, .arch:arm64]
+
+# ─── manifest: the names consumers pin ──────────────────────────────────────
+.manifest:
+  extends: [.docker, .arch:amd64]
+  stage: publish
+  script:
+    - set -eu
+    - IMAGE="${REGISTRY_PREFIX}/${NAME}"
+    - |
+      if [ "${PUSH:-yes}" = "no" ]; then
+        echo "PUSH=no — would publish ${IMAGE}:${IMAGE_TAG} and ${IMAGE}:${MAJOR} from ${IMAGE}:${IMAGE_TAG}-amd64 + ${IMAGE}:${IMAGE_TAG}-arm64; nothing was pushed, so nothing to assemble"
+        exit 0
+      fi
+    # Assemble without writing, and read what WOULD be written: an index is
+    # only published if it carries both platforms.
+    - >
+      docker buildx imagetools create --dry-run
+      -t "${IMAGE}:${IMAGE_TAG}"
+      "${IMAGE}:${IMAGE_TAG}-amd64" "${IMAGE}:${IMAGE_TAG}-arm64"
+      > index.json
+    - cat index.json
+    - |
+      for a in amd64 arm64; do
+        grep -q "\"architecture\": *\"$a\"" index.json || { echo "the index has no linux/$a — publishing nothing" >&2; exit 1; }
+      done
+    - docker buildx imagetools create -t "${IMAGE}:${IMAGE_TAG}" "${IMAGE}:${IMAGE_TAG}-amd64" "${IMAGE}:${IMAGE_TAG}-arm64"
+    # Read the published tag back from the registry, not from our own output.
+    - docker buildx imagetools inspect "${IMAGE}:${IMAGE_TAG}" | tee inspect.txt
+    - grep -q 'linux/amd64' inspect.txt && grep -q 'linux/arm64' inspect.txt
+    # The moving tag last, and as a copy of the verified dated index.
+    - docker buildx imagetools create -t "${IMAGE}:${MAJOR}" "${IMAGE}:${IMAGE_TAG}"
+    - echo "published ${IMAGE}:${IMAGE_TAG} and ${IMAGE}:${MAJOR} (linux/amd64 + linux/arm64)"
+
+manifest:python-base:
+  extends: .manifest
+  needs: ["prepare:tag", "python-chain:amd64", "python-chain:arm64"]
+  variables: {NAME: python-base}
+
+manifest:media-base:
+  extends: .manifest
+  needs: ["prepare:tag", "python-chain:amd64", "python-chain:arm64"]
+  variables: {NAME: media-base}
+
+manifest:stapel-runtime:
+  extends: .manifest
+  needs: ["prepare:tag", "python-chain:amd64", "python-chain:arm64"]
+  variables: {NAME: stapel-runtime}
+
+manifest:ml-base:
+  extends: .manifest
+  needs: ["prepare:tag", "python-chain:amd64", "python-chain:arm64"]
+  variables: {NAME: ml-base}
+
+manifest:node-build:
+  extends: .manifest
+  needs: ["prepare:tag", "node-build:amd64", "node-build:arm64"]
+  variables: {NAME: node-build}
+
+# ─── verify: a generated project's preview images are thin ──────────────────
+#
+# stapel-tools' `thin-check` scaffolds each composite with --image-base fleet
+# on THIS pipeline's tag, builds the backend and the frontend export image,
+# and fails when the backend's unique layers exceed 300 MB, when pip
+# --dry-run inside stapel-runtime would install anything, or when the export
+# image carries a node_modules directory. The upstream guard proves the
+# public-image path still builds. Never on a merge request: those pipelines
+# push nothing, so there is no runtime tag to build FROM.
+#
+# The four composites run on amd64, where the stands are. arm64 runs one
+# (shop): it pulls the dated INDEX on an arm64 daemon, so it is also the proof
+# that the published tag resolves to the arm64 half — the path the
+# workstation takes — at the price of one short job rather than four.
+.scaffold:
+  extends: [.docker, .arch:amd64]
+  stage: verify
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *image_inputs
+  timeout: 45m
+  script:
+    - apk add --no-cache python3 py3-pip git >/dev/null
+    - python3 -m venv /tmp/tools
+    - /tmp/tools/bin/pip install --quiet --no-cache-dir "stapel-tools @ git+https://github.com/usestapel/stapel-tools@${STAPEL_TOOLS_REF}"
+    - >
+      /tmp/tools/bin/stapel-runtime-image thin-check
+      --composite "$COMPOSITE" --image-base "$IMAGE_BASE" --fleet-tag "$IMAGE_TAG" --json
+      > thin-report.json || { cat thin-report.json; exit 1; }
+    - cat thin-report.json
+  artifacts:
+    when: always
+    paths: [thin-report.json]
+
+scaffold-thin:
+  extends: .scaffold
+  needs: ["prepare:tag", "manifest:stapel-runtime", "manifest:node-build"]
+  variables:
+    IMAGE_BASE: fleet
+  parallel:
+    matrix:
+      - COMPOSITE: [shop, booking, classified, social]
+
+scaffold-thin:arm64:
+  extends: [.scaffold, .arch:arm64]
+  needs: ["prepare:tag", "manifest:stapel-runtime", "manifest:node-build"]
+  variables:
+    IMAGE_BASE: fleet
+    COMPOSITE: shop
+
+scaffold-upstream-guard:
+  extends: .scaffold
+  needs: ["prepare:tag"]
+  variables:
+    IMAGE_BASE: upstream
+    COMPOSITE: shop
+
+# Red when the catalog has moved ahead of the runtime: the NEWEST stapel-tools
+# on PyPI emits each composite's requirements and stapel-runtime-check runs
+# them inside this pipeline's runtime. The images are already pushed by then
+# (a weekly CVE rebuild still lands); the red pipeline says "bump
+# STAPEL_TOOLS_REF".
+catalog-drift:
+  extends: [.docker, .arch:amd64]
+  stage: verify
+  needs: ["prepare:tag", "manifest:stapel-runtime"]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  script:
+    - apk add --no-cache python3 py3-pip >/dev/null
+    - python3 -m venv /tmp/tools
+    - /tmp/tools/bin/pip install --quiet --no-cache-dir stapel-tools
+    - /tmp/tools/bin/pip show stapel-tools | head -2
+    - /tmp/tools/bin/stapel-runtime-image emit --out /tmp/latest
+    - RUNTIME="${REGISTRY_PREFIX}/stapel-runtime:${IMAGE_TAG}"
+    - rc=0
+    - |
+      for f in /tmp/latest/composites/*.txt; do
+        docker run --rm -i --entrypoint sh "$RUNTIME" -c 'cat > /tmp/r.txt && stapel-runtime-check /tmp/r.txt' < "$f" || rc=1
+      done
+    - exit $rc

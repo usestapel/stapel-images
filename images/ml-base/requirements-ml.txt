@@ -1,0 +1,87 @@
+# ml-base — CPU torch, and nothing that is not torch.
+#
+# One service in the estate needs this, and this file names it so the next
+# person can check whether that is still true: the diarization service of the
+# meetings fleet — a self-hosted pyannote speaker-diarization wrapper. Its
+# requirements.txt today is
+#
+#   --extra-index-url https://download.pytorch.org/whl/cpu
+#   torch==2.5.1
+#   torchaudio==2.5.1
+#   pyannote.audio==3.3.2
+#   huggingface_hub<1.0
+#   fastapi==0.115.6 / uvicorn / python-multipart
+#
+# and it builds on the host, from that index, every time. torch's CPU wheel is
+# ~200 MB and torchaudio's is not small either; pulling them over an already
+# busy host's uplink is most of that service's build.
+#
+# No other service in either fleet imports torch, onnxruntime, transformers or
+# sentence-transformers — checked across all 17 Stapel services plus that
+# fleet's benchmark harness. Its agent service talks to Anthropic over HTTP
+# (`anthropic>=0.40`) and the recordings service's vector layer stores
+# embeddings in pgvector that something else produced; neither runs a model
+# in-process. So this image has exactly one consumer today, and that is
+# stated rather than hidden.
+#
+# The versions used to be that service's own pins (2.5.1), NOT the newest on
+# PyPI. A base image whose torch does not match the consumer's pin is 200 MB
+# that gets downloaded and then replaced — the exact cost this repo exists to
+# remove. Bumping these means bumping the consumer in the same wave.
+#
+# 2026-09-13: python-base moved to Python 3.14 and this file had to move with
+# it, because it is not a preference any more. torch publishes no cp314 build
+# below 2.9.0 — the build failed with
+#
+#   ERROR: Could not find a version that satisfies the requirement torch==2.5.1
+#     (from versions: 2.9.0, 2.9.0+cpu, 2.9.1, ... 2.14.0)
+#
+# 2.9.1 is the OLDEST cp314 build, chosen over the newest so the jump from the
+# consumer's 2.5.1 is the smallest one the interpreter allows. Verified to
+# RESOLVE for linux/cp314 together with pyannote.audio 3.3.2 (which pins
+# torchmetrics, torch-audiomentations and torch-pitch-shift behind it).
+#
+# RESOLVING IS NOT WORKING. This is a four-minor jump under a model-serving
+# stack, and nothing here has run a single second of audio. Before the
+# diarization service is pointed at this image, run its own audio path against
+# a known recording and compare the diarization against the previous output —
+# it is the one check in a migration that fails in production rather than at
+# build time.
+#
+# pyannote.audio itself stays in the service: it is ~10 MB, it moves on its
+# own schedule, and it is the layer that changes when the diarization
+# behaviour changes.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.9.1
+torchaudio==2.9.1
+
+# Found by the smoke test on this image's FIRST build, not by reading:
+#
+#   UserWarning: Failed to initialize NumPy: No module named 'numpy'
+#     (Triggered internally at ../torch/csrc/utils/tensor_numpy.cpp:84)
+#
+# torch declares no hard dependency on numpy and imports perfectly well
+# without it — it simply loses every numpy interop path (`.numpy()`,
+# `from_numpy`, and a good deal of torchaudio's I/O) and says so in a warning
+# that a service's logs would carry forever. The consumer, pyannote.audio,
+# needs numpy anyway; putting it here means the base is complete rather than
+# complete-looking.
+#
+# 2.1.3 was the line torch 2.5.1 was built and tested against, and it was kept
+# because newer numpy majors have broken ABI compatibility with older torch
+# builds before.
+#
+# 2026-09-13, the second failure of this file on Python 3.14 and the more
+# interesting one. numpy publishes no cp314 wheel below 2.3.2, so pip fell
+# back to the sdist and tried to COMPILE it — in an image that deliberately
+# carries no compiler:
+#
+#   ../meson.build:1:0: ERROR: Unknown compiler(s): [['cc'], ['gcc'], ...]
+#
+# That is python-base's `apt-get purge build-essential` doing exactly its job:
+# the absence of a toolchain turned "silently build a C extension at image
+# build time" into a loud stop. 2.3.2 is the oldest cp314 wheel, paired with
+# torch 2.9.1 which is the oldest cp314 torch. Verified to resolve for
+# linux/cp314 with `--only-binary :all:` — every pin here lands as a wheel,
+# which is the property this image needs and the one the failure denied.
+numpy==2.3.2

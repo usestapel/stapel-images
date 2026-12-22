@@ -1,0 +1,95 @@
+# Build every base image natively on amd64 and arm64 and publish to
+# ghcr.io/usestapel/stapel-images/<name>. The GitLab pipeline (.gitlab-ci.yml)
+# does the same for the mirror registry; the logic lives in ci/build.sh.
+#
+#   push to main   the image changed because somebody changed it
+#   schedule       weekly rebuild with nothing changed, so a CVE fixed in
+#                  Debian or in a pinned wheel reaches consumers
+#   pull_request   build + smoke, never pushed
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/**", "ci/**", "images/**"]
+  schedule:
+    - cron: "17 3 * * 1"
+  pull_request:
+    paths: [".github/workflows/**", "ci/**", "images/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOCKER_BUILDKIT: "1"
+  REGISTRY_PREFIX: ghcr.io/usestapel/stapel-images
+  MAJOR: "1"
+  # stapel-tools v0.82.1 — keep equal to STAPEL_TOOLS_REF in .gitlab-ci.yml.
+  STAPEL_TOOLS_REF: "e5d61fd83b983653faf374a1eded8d4cec0d4adb"
+  PUSH: ${{ github.event_name == 'pull_request' && 'no' || 'yes' }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+    steps:
+      - id: t
+        run: echo "tag=$(date -u +%Y%m%d)-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        chain: ["python-base media-base stapel-runtime ml-base", "node-build"]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE_TAG: ${{ needs.prepare.outputs.tag }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to ghcr.io
+        if: env.PUSH == 'yes'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build, smoke, push
+        run: ./ci/build.sh ${{ matrix.chain }}
+
+  manifest:
+    needs: [prepare, build]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [python-base, media-base, stapel-runtime, ml-base, node-build]
+    env:
+      IMAGE_TAG: ${{ needs.prepare.outputs.tag }}
+      NAME: ${{ matrix.name }}
+    steps:
+      - name: Log in to ghcr.io
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Assemble the index, verify both platforms, then move the tags
+        run: |
+          set -eu
+          IMAGE="${REGISTRY_PREFIX}/${NAME}"
+          docker buildx imagetools create --dry-run -t "${IMAGE}:${IMAGE_TAG}" \
+            "${IMAGE}:${IMAGE_TAG}-amd64" "${IMAGE}:${IMAGE_TAG}-arm64" > index.json
+          for a in amd64 arm64; do
+            grep -q "\"architecture\": *\"$a\"" index.json || { echo "the index has no linux/$a — publishing nothing" >&2; exit 1; }
+          done
+          docker buildx imagetools create -t "${IMAGE}:${IMAGE_TAG}" \
+            "${IMAGE}:${IMAGE_TAG}-amd64" "${IMAGE}:${IMAGE_TAG}-arm64"
+          docker buildx imagetools inspect "${IMAGE}:${IMAGE_TAG}" | tee inspect.txt
+          grep -q 'linux/amd64' inspect.txt && grep -q 'linux/arm64' inspect.txt
+          docker buildx imagetools create -t "${IMAGE}:${MAJOR}" "${IMAGE}:${IMAGE_TAG}"
+          echo "published ${IMAGE}:${IMAGE_TAG} and ${IMAGE}:${MAJOR}"
