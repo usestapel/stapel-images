@@ -96,7 +96,15 @@ for NAME in "$@"; do
   if [ "${PUSH:-yes}" = "no" ]; then
     echo "PUSH=no — ${REF} built and smoked, not pushed (merge request pipeline)"
   else
-    docker push "${REF}"
+    # ghcr.io intermittently answers "unknown blob" while cross-repository
+    # blob mounts of two parallel pushes race; the retry makes it a re-push.
+    n=0
+    until docker push "${REF}"; do
+      n=$((n + 1))
+      [ "$n" -lt 4 ] || { echo "push of ${REF} failed ${n} times" >&2; exit 1; }
+      echo "push failed, retry ${n}/3 in $((n * 15)) s" >&2
+      sleep $((n * 15))
+    done
     echo "pushed ${REF}"
   fi
 done
